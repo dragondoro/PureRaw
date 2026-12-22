@@ -5,9 +5,9 @@ PureRAW is an independent Android camera app prototype. This repository includes
 ## Build the APK in GitHub (no local Android Studio required)
 
 1. Sign in to GitHub and create a **new empty repository** (for example, `PureRAW`).
-2. Upload the contents of this folder to the repository's root. Make sure `.github/workflows/android-apk.yml` is included. You can upload the extracted files through GitHub's web interface, or push them with Git.
+2. The repository includes `.github/workflows/android-build.yml`, which builds the APK automatically on pushes and pull requests. You can also run it manually from the Actions tab.
 3. Open the repository's **Actions** tab.
-4. Select **Build PureRAW APK**. If it has not started automatically after your first push, choose **Run workflow**.
+4. Select **Android build** and choose **Run workflow** if you want to start a manual build.
 5. Wait for the workflow to finish successfully.
 6. Open that workflow run and scroll to **Artifacts**.
 7. Download **PureRAW-debug-apk** and extract it. The installable file is `app-debug.apk`.
