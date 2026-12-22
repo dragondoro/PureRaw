@@ -7,6 +7,8 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.os.Handler
+import android.os.Looper
 import android.media.Image
 import android.media.ImageReader
 import android.os.Build
@@ -30,6 +32,7 @@ class MainActivity : Activity() {
     private lateinit var lensRow: LinearLayout
     private lateinit var cameraManager: CameraManager
     private val cameraExecutor = Executors.newSingleThreadExecutor()
+    private val imageHandler = Handler(Looper.getMainLooper())
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
@@ -145,19 +148,19 @@ class MainActivity : Activity() {
             }
             jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, android.graphics.ImageFormat.JPEG, 2)
             jpegReader!!.setOnImageAvailableListener({ reader ->
-                reader.acquireNextImage()?.use { saveJpeg(it) }
-            }, cameraExecutor)
+                cameraExecutor.execute { reader.acquireNextImage()?.use { saveJpeg(it) } }
+            }, imageHandler)
 
             if (rawAvailable) {
                 val rawSize = configs!!.getOutputSizes(android.graphics.ImageFormat.RAW_SENSOR)
                     .maxByOrNull { it.width.toLong() * it.height }!!
                 rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, android.graphics.ImageFormat.RAW_SENSOR, 2)
                 rawReader!!.setOnImageAvailableListener({ reader ->
-                    reader.acquireNextImage()?.use { image -> saveDng(image) }
-                }, cameraExecutor)
+                    cameraExecutor.execute { reader.acquireNextImage()?.use { image -> saveDng(image) } }
+                }, imageHandler)
             }
 
-            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+            cameraManager.openCamera(cameraId, cameraExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
                     startPreview()
@@ -172,7 +175,7 @@ class MainActivity : Activity() {
                     cameraDevice = null
                     updateStatus("Camera error: $error")
                 }
-            }, cameraExecutor)
+            })
             updateStatus(if (rawAvailable) "RAW supported · preparing preview" else "JPEG only on selected camera")
         } catch (e: Exception) {
             updateStatus("Camera unavailable: ${e.message}")
@@ -190,7 +193,7 @@ class MainActivity : Activity() {
         val outputs = mutableListOf(previewSurface, jpegReader!!.surface)
         rawReader?.let { outputs.add(it.surface) }
         try {
-            device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+            device.createCaptureSession(outputs, cameraExecutor, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
                     try {
@@ -201,14 +204,14 @@ class MainActivity : Activity() {
                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         }
                         applyZoom(previewRequestBuilder!!)
-                        s.setRepeatingRequest(previewRequestBuilder!!.build(), null, cameraExecutor)
+                        s.setRepeatingRequest(previewRequestBuilder!!.build(), cameraExecutor, null)
                         updateStatus(if (rawAvailable) "Ready · RAW + JPEG available" else "Ready · JPEG only")
                     } catch (e: Exception) { updateStatus("Preview error: ${e.message}") }
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     updateStatus("Camera session configuration failed")
                 }
-            }, cameraExecutor)
+            })
         } catch (e: Exception) { updateStatus("Session error: ${e.message}") }
     }
 
@@ -225,12 +228,12 @@ class MainActivity : Activity() {
                 set(CaptureRequest.JPEG_ORIENTATION, windowManager.defaultDisplay.rotation.let { rotation -> rotationToDegrees(rotation) })
                 applyZoom(this)
             }.build()
-            s.capture(request, object : CameraCaptureSession.CaptureCallback() {
+            s.capture(request, cameraExecutor, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                     lastCaptureResult = result
                     updateStatus(if (rawAvailable) "Captured · saving RAW + JPEG…" else "Captured · saving JPEG…")
                 }
-            }, cameraExecutor)
+            })
         } catch (e: Exception) { updateStatus("Capture failed: ${e.message}") }
     }
 
@@ -299,7 +302,7 @@ class MainActivity : Activity() {
         if (builder != null && activeSession != null) {
             try {
                 applyZoom(builder)
-                activeSession.setRepeatingRequest(builder.build(), null, cameraExecutor)
+                activeSession.setRepeatingRequest(builder.build(), cameraExecutor, null)
                 updateStatus("Lens set to ${ratio}x · ${if (rawAvailable) "RAW + JPEG" else "JPEG"}")
             } catch (e: Exception) {
                 updateStatus("Could not change lens: ${e.message}")
