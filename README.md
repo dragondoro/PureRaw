@@ -1,40 +1,33 @@
-# PureRAW — GitHub-ready Android Camera2 prototype
+# PureRAW 0.3.0
 
-PureRAW is an independent Android camera app prototype. This repository includes a GitHub Actions workflow that builds a debug APK in the cloud.
+PureRAW is an independent Android Camera2 camera application focused on saving the highest JPEG and RAW resolutions advertised by the selected camera. This release adds camera and lens capability discovery, full-resolution capture, synchronized RAW/JPEG saving, and a clearer distinction between optical lenses and zoom.
 
-## Build the APK in GitHub (no local Android Studio required)
+## What changed in 0.3.0
 
-1. Sign in to GitHub and create a **new empty repository** (for example, `PureRAW`).
-2. The repository includes `.github/workflows/android-build.yml`, which builds the APK automatically on pushes and pull requests. You can also run it manually from the Actions tab.
-3. Open the repository's **Actions** tab.
-4. Select **Android build** and choose **Run workflow** if you want to start a manual build.
-5. Wait for the workflow to finish successfully.
-6. Open that workflow run and scroll to **Artifacts**.
-7. Download **PureRAW-debug-apk** and extract it. The installable file is `app-debug.apk`.
-8. Transfer the APK to your Galaxy S25 Ultra and install it. Android may ask you to allow installation from the app you used to open the APK.
+- Discovers rear-facing logical and standalone cameras, plus physical camera IDs exposed by logical multi-camera devices.
+- Reads each discovered sensor's JPEG and RAW_SENSOR output sizes and selects the largest advertised size for the active camera.
+- Shows the selected JPEG and RAW dimensions in the camera interface; sensors without RAW support are identified as JPEG-only.
+- Requests JPEG quality 100 and writes the camera-produced image buffers without resizing or app-side filters.
+- Pairs RAW frames with the matching capture result and uses that camera's characteristics and metadata when creating DNG files.
+- Captures RAW and JPEG in one session when the camera supports that output combination. If not, it falls back to JPEG rather than presenting a non-working capture session.
+- Adds supported 0.6x, 1x, 2x, 3x, and 5x choices. Where Camera2 exposes a matching physical camera, PureRAW routes preview and capture outputs to that physical camera. Other choices use the advertised camera zoom range or a sensor crop and are not represented as optical lenses.
+- Closes camera sessions and readers during lens changes and activity backgrounding, and guards capture against overlapping requests.
+- Saves paired files to `DCIM/PureRAW` through MediaStore.
 
-The workflow installs Java 17, Gradle 8.9, Android SDK Platform 35 and Build Tools 35.0.0 in GitHub's hosted runner. A Gradle wrapper is not required for this workflow because it invokes the installed Gradle directly.
+## Build
 
-## What the current prototype does
+The GitHub Actions workflow builds a debug APK on pushes, pull requests, or manual dispatch. It uses Java 17, Gradle 8.9, Android SDK Platform 35, and Build Tools 35.0.0. Download the `PureRAW-debug-apk` artifact from the completed workflow.
 
-- Opens the first rear-facing camera exposed through Android Camera2.
-- Adds 0.6x, 1x, 3x and 5x zoom/lens buttons when the camera HAL advertises those zoom ratios.
-- Applies the selected zoom to both the live preview and still capture; on Samsung logical multi-camera hardware, the HAL may switch physical lenses automatically.
-- Captures JPEG at the highest advertised JPEG resolution.
-- Captures DNG when the selected camera advertises `RAW_SENSOR`.
-- Saves output in `DCIM/PureRAW`.
-- Uses an independent Camera2 capture path rather than Samsung Camera.
+The debug APK is intended for local installation and is not a Play Store-signed release. `versionName` is `0.3.0`.
 
-## Important limitations
+## Camera and image-quality notes
 
-This app does **not** disable Samsung's system-wide image processing. It does not remove ISP, sensor, firmware, or Android camera HAL processing. It avoids the Samsung Camera app's own camera pipeline and saves RAW when the selected camera exposes it.
+Camera2 only reports capabilities exposed by the device's camera HAL. A physical lens or RAW format is omitted when it is not advertised. The camera HAL may still perform sensor processing; using Camera2 does not disable Samsung firmware, ISP, or Android camera-pipeline processing.
 
-This is an early prototype, not a fully tested S25 Ultra camera replacement. It currently uses the first rear-facing logical camera and requests lens/zoom changes through the Camera2 zoom-ratio API. Whether a button maps to a dedicated physical lens depends on what Samsung exposes through the camera HAL. Manual exposure UI, video, and a full gallery are not yet included. Samsung may expose different capabilities by camera ID and firmware. Test on the actual device.
+Whether a particular RAW/JPEG/preview stream combination is supported depends on the active camera, selected resolutions, and device firmware. When the simultaneous combination is rejected, the app keeps JPEG preview and capture available and reports the limitation. The app does not claim that every sensor supports RAW or that digital zoom is an optical focal length.
 
-## Technical details
+The app requires camera permission. Captures are saved using scoped MediaStore access; no broad storage permission is requested.
 
-- Kotlin
-- Android Camera2 API
-- Min SDK 29 (Android 10)
-- Target / compile SDK 35
-- Debug APK is unsigned for Play Store distribution; Android can install it for local testing.
+## Verification status
+
+The source repository does not include instrumentation tests or an emulator configuration. A physical Galaxy S25 Ultra was not connected during this work, so S25 Ultra lens mapping, stream combinations, DNG compatibility, and image quality still require on-device verification. See the release report in the change handoff for the build and automated-test results available in this environment.
