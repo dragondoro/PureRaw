@@ -291,12 +291,12 @@ class MainActivity : Activity() {
             val isLogical = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                 ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isLogical) {
-                chars.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_PHYSICAL_IDS)
-                    .orEmpty()
-                    .forEach { physicalId ->
-                        val physicalChars = chars.getPhysicalCameraCharacteristics(physicalId)
+                physicalCameraIds(chars).forEach { physicalId ->
+                    val physicalChars = physicalCharacteristics(chars, physicalId)
+                    if (physicalChars != null) {
                         profiles += sensorProfile(id, physicalId, physicalChars)
                     }
+                }
             }
         }
 
@@ -374,6 +374,32 @@ class MainActivity : Activity() {
             null
         }
         return SensorProfile(cameraId, physicalCameraId, chars, jpegSize, rawSize, equivalentFocalLength)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun physicalCameraIds(chars: CameraCharacteristics): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptySet()
+        return try {
+            val keyField = CameraCharacteristics::class.java.getField(
+                "LOGICAL_MULTI_CAMERA_PHYSICAL_IDS"
+            )
+            val key = keyField.get(null) as CameraCharacteristics.Key<Set<String>>
+            chars.get(key).orEmpty()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun physicalCharacteristics(
+        chars: CameraCharacteristics,
+        physicalId: String
+    ): CameraCharacteristics? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return try {
+            chars.getPhysicalCameraCharacteristics(physicalId)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun configurePreview(device: CameraDevice, epoch: Int) {
