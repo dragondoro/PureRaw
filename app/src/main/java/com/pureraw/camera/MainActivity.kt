@@ -4,7 +4,11 @@ import android.Manifest
 import android.app.Activity
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -17,8 +21,8 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
-import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
 import android.media.ImageReader
@@ -27,23 +31,48 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.graphics.PixelFormat
 import android.util.Size
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.IOException
-import java.util.concurrent.Executor
+import java.util.EnumSet
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
+import com.google.ar.core.Anchor
+import com.google.ar.core.ArCoreApk
+import com.google.ar.core.Config
+import com.google.ar.core.Frame
+import com.google.ar.core.HitResult
+import com.google.ar.core.Plane
+import com.google.ar.core.Point
+import com.google.ar.core.Session
+import com.google.ar.core.SharedCamera
+import com.google.ar.core.TrackingState
+import com.google.ar.core.exceptions.CameraNotAvailableException
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
 
 class MainActivity : Activity() {
     private data class SensorProfile(
@@ -73,31 +102,69 @@ class MainActivity : Activity() {
 
     private lateinit var textureView: TextureView
     private lateinit var status: TextView
+    private lateinit var focusStatus: TextView
     private lateinit var resolutionInfo: TextView
     private lateinit var lensRow: LinearLayout
     private lateinit var captureButton: Button
+    private lateinit var focusIndicator: FocusIndicatorView
+    private lateinit var glSurfaceView: GLSurfaceView
     private lateinit var cameraManager: CameraManager
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val cameraThread = HandlerThread("CameraCallbacks").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
     private val captureIds = AtomicLong()
     private val captureLock = Any()
+    private val pendingSpatialTap = AtomicReference<PointF?>()
+    private val anchorLock = Any()
+    private val clearAnchorRequested = AtomicBoolean(false)
 
-    private var cameraDevice: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
+    @Volatile private var cameraDevice: CameraDevice? = null
+    @Volatile private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
     private var previewSurface: Surface? = null
-    private var previewRequestBuilder: CaptureRequest.Builder? = null
-    private var activeProfile: SensorProfile? = null
+    private var previewSize: Size? = null
+    @Volatile private var previewRequestBuilder: CaptureRequest.Builder? = null
+    @Volatile private var activeProfile: SensorProfile? = null
     private var selectedOption: LensOption? = null
     private var lensOptions: List<LensOption> = emptyList()
     private var activeRawSession = false
     private var cameraOpening = false
     private var activityActive = false
+    @Volatile private var arSession: Session? = null
+    @Volatile private var sharedCamera: SharedCamera? = null
+    @Volatile private var arCoreActive = false
+    @Volatile private var arCoreSharedCameraActive = false
+    private var arCameraId: String? = null
+    private var arTextureSize: Size? = null
+    @Volatile private var arTextureId = 0
+    private var glViewportWidth = 0
+    private var glViewportHeight = 0
+    private var spatialAnchor: Anchor? = null
+    @Volatile private var spatialStatus: String? = null
+    @Volatile private var spatialMeteringPoint: PointF? = null
+    @Volatile private var lastSpatialMeteringUpdateMs = 0L
+    private var disableArCoreForCurrentCamera = false
+    private var arCoreInstallRequested = false
+    private var arCoreInstallPending = false
+    private var arCoreDisplayGeometryDirty = true
+    private val arCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureFailed(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            failure: CaptureFailure
+        ) {
+            if (arCoreSharedCameraActive) {
+                setSpatialStatus("ARCore camera frame lost · waiting for tracking")
+            }
+        }
+    }
     private var cameraEpoch = 0
     private var captureBatch: CaptureBatch? = null
     private var captureTimeoutRunnable: Runnable? = null
+    @Volatile private var focusMeteringRegion: MeteringRectangle? = null
+    @Volatile private var focusAfSupported = false
+    @Volatile private var focusGeneration = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,6 +178,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityActive = true
+        glSurfaceView.onResume()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             textureView.post { openCamera() }
         }
@@ -118,6 +186,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         activityActive = false
+        disableArCoreForCurrentCamera = false
+        glSurfaceView.onPause()
         closeActiveCamera()
         super.onPause()
     }
@@ -133,9 +203,81 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF080B10.toInt())
         }
+        val previewContainer = FrameLayout(this)
         textureView = TextureView(this)
-        base.addView(
+        previewContainer.addView(
             textureView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        glSurfaceView = GLSurfaceView(this).apply {
+            setZOrderMediaOverlay(true)
+            holder.setFormat(PixelFormat.TRANSLUCENT)
+            setEGLContextClientVersion(2)
+            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+            setRenderer(object : GLSurfaceView.Renderer {
+                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                    GLES20.glClearColor(0f, 0f, 0f, 0f)
+                    val textures = IntArray(1)
+                    GLES20.glGenTextures(1, textures, 0)
+                    arTextureId = textures[0]
+                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, arTextureId)
+                    GLES20.glTexParameteri(
+                        GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                        GLES20.GL_TEXTURE_MIN_FILTER,
+                        GLES20.GL_LINEAR
+                    )
+                    GLES20.glTexParameteri(
+                        GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                        GLES20.GL_TEXTURE_MAG_FILTER,
+                        GLES20.GL_LINEAR
+                    )
+                    GLES20.glTexParameteri(
+                        GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                        GLES20.GL_TEXTURE_WRAP_S,
+                        GLES20.GL_CLAMP_TO_EDGE
+                    )
+                    GLES20.glTexParameteri(
+                        GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                        GLES20.GL_TEXTURE_WRAP_T,
+                        GLES20.GL_CLAMP_TO_EDGE
+                    )
+                    runOnUiThread { openCamera() }
+                }
+
+                override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+                    glViewportWidth = width
+                    glViewportHeight = height
+                    GLES20.glViewport(0, 0, width, height)
+                    arCoreDisplayGeometryDirty = true
+                }
+
+                override fun onDrawFrame(gl: GL10?) {
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+                    updateSpatialFrame()
+                }
+            })
+            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        }
+        previewContainer.addView(
+            glSurfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        focusIndicator = FocusIndicatorView(this)
+        previewContainer.addView(
+            focusIndicator,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        base.addView(
+            previewContainer,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
@@ -146,7 +288,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF080B10.toInt())
         }
         val title = TextView(this).apply {
-            text = "PURERAW 0.3"
+            text = "PURERAW 0.4"
             textSize = 18f
             letterSpacing = 0.22f
             setTextColor(0xFFF2F5FA.toInt())
@@ -166,6 +308,13 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 10)
         }
+        focusStatus = TextView(this).apply {
+            text = "Tap preview to focus · screen-only marker · world tracking unavailable"
+            textSize = 10f
+            setTextColor(0xFF8898AA.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 8)
+        }
         lensRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -178,6 +327,7 @@ class MainActivity : Activity() {
             text = "CAPTURE  •  RAW + JPEG"
             setOnClickListener { capturePhoto() }
         }
+        focusIndicator.isClickable = true
         val note = TextView(this).apply {
             text = "Camera2 capture · JPEG quality 100 · no app-side image filters"
             textSize = 10f
@@ -188,6 +338,7 @@ class MainActivity : Activity() {
         bottom.addView(title)
         bottom.addView(status)
         bottom.addView(resolutionInfo)
+        bottom.addView(focusStatus)
         bottom.addView(lensScroll)
         bottom.addView(captureButton)
         bottom.addView(note)
@@ -199,7 +350,9 @@ class MainActivity : Activity() {
                 openCamera()
             }
 
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                configurePreviewTransform(width, height)
+            }
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
         }
@@ -223,10 +376,29 @@ class MainActivity : Activity() {
             updateResolutionInfo(option.profile)
             renderLensButtons()
 
+            val arCoreAvailable = tryPrepareArCore(option)
+            if (arCoreInstallPending) {
+                cameraOpening = false
+                return
+            }
+            if (canAttemptArCore(option) && arTextureId == 0) {
+                cameraOpening = false
+                return
+            }
+            val preferredPreviewSize = if (arCoreAvailable) arTextureSize else null
+            prepareCameraOutputs(option.profile, preferredPreviewSize)
+            if (arCoreAvailable) {
+                val appSurfaces = buildList {
+                    previewSurface?.let(::add)
+                    jpegReader?.surface?.let(::add)
+                    rawReader?.surface?.let(::add)
+                }
+                sharedCamera?.setAppSurfaces(arCameraId!!, appSurfaces)
+            }
+
             val epoch = ++cameraEpoch
             cameraOpening = true
-            val executor: Executor = cameraExecutor
-            cameraManager.openCamera(option.profile.cameraId, executor, object : CameraDevice.StateCallback() {
+            val deviceStateCallback = object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     if (!activityActive || epoch != cameraEpoch) {
                         camera.close()
@@ -234,7 +406,7 @@ class MainActivity : Activity() {
                     }
                     cameraOpening = false
                     cameraDevice = camera
-                    configurePreview(camera, epoch)
+                    createSession(camera, epoch, includeRaw = rawReader != null)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -242,7 +414,12 @@ class MainActivity : Activity() {
                     if (epoch == cameraEpoch) {
                         cameraDevice = null
                         cameraOpening = false
-                        updateStatus("Camera disconnected")
+                        if (arCoreSharedCameraActive) {
+                            fallBackFromArCore("ARCore camera disconnected")
+                        } else {
+                            closeActiveCamera()
+                            updateStatus("Camera disconnected")
+                        }
                     }
                 }
 
@@ -251,15 +428,120 @@ class MainActivity : Activity() {
                     if (epoch == cameraEpoch) {
                         cameraDevice = null
                         cameraOpening = false
-                        updateStatus("Camera error: $error")
+                        if (arCoreSharedCameraActive) {
+                            fallBackFromArCore("ARCore camera error: $error")
+                        } else {
+                            closeActiveCamera()
+                            updateStatus("Camera error: $error")
+                        }
                     }
                 }
-            })
-            updateStatus("Opening camera…")
+            }
+            val cameraId = if (arCoreAvailable) arCameraId!! else option.profile.cameraId
+            val arCamera = sharedCamera
+            if (arCoreAvailable && arCamera != null) {
+                val wrappedCallback = arCamera.createARDeviceStateCallback(
+                    deviceStateCallback,
+                    cameraHandler
+                )
+                cameraManager.openCamera(cameraId, wrappedCallback, cameraHandler)
+                updateStatus("Opening shared Camera2 / ARCore camera…")
+            } else {
+                cameraManager.openCamera(cameraId, deviceStateCallback, cameraHandler)
+                updateStatus("Opening camera…")
+            }
         } catch (e: Exception) {
             cameraOpening = false
+            if (arCoreSharedCameraActive) {
+                fallBackFromArCore("ARCore shared-camera setup failed")
+                return
+            }
+            closeActiveCamera()
             updateStatus("Camera unavailable: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    private fun canAttemptArCore(option: LensOption): Boolean =
+        !disableArCoreForCurrentCamera &&
+            option.profile.physicalCameraId == null &&
+            option.targetRatio == 1f
+
+    private fun tryPrepareArCore(option: LensOption): Boolean {
+        arCoreSharedCameraActive = false
+        if (!canAttemptArCore(option)) {
+            updateFocusStatus("Spatial tracking unavailable for this lens/zoom · screen focus")
+            return false
+        }
+        if (arTextureId == 0) return false
+        val installStatus = try {
+            ArCoreApk.getInstance().requestInstall(this, !arCoreInstallRequested)
+        } catch (e: Exception) {
+            updateFocusStatus("ARCore unavailable · screen-only focus")
+            return false
+        }
+        if (installStatus == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+            arCoreInstallRequested = true
+            arCoreInstallPending = true
+            updateFocusStatus("Installing ARCore · camera will open when setup finishes")
+            return false
+        }
+        arCoreInstallRequested = false
+        arCoreInstallPending = false
+
+        return try {
+            val session = Session(this, EnumSet.of(Session.Feature.SHARED_CAMERA))
+            val config = session.config.apply { focusMode = Config.FocusMode.AUTO }
+            session.configure(config)
+            val configCameraId = session.cameraConfig.cameraId
+            if (configCameraId != option.profile.cameraId) {
+                session.close()
+                updateFocusStatus("ARCore camera does not match selected sensor · screen-only focus")
+                return false
+            }
+            val textureSize = session.cameraConfig.textureSize
+            if (!bindArCoreTexture(session)) {
+                session.close()
+                updateFocusStatus("ARCore camera texture unavailable · screen-only focus")
+                return false
+            }
+            arSession = session
+            sharedCamera = session.sharedCamera
+            arCameraId = configCameraId
+            arTextureSize = Size(textureSize.width, textureSize.height)
+            arCoreSharedCameraActive = true
+            updateFocusStatus("ARCore world tracking starting…")
+            true
+        } catch (e: Exception) {
+            closeArCoreSession()
+            updateFocusStatus("ARCore unavailable · screen-only focus")
+            false
+        }
+    }
+
+    private fun bindArCoreTexture(session: Session): Boolean {
+        if (arTextureId == 0) return false
+        val latch = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        glSurfaceView.queueEvent {
+            try {
+                session.setCameraTextureName(arTextureId)
+            } catch (e: Throwable) {
+                failure.set(e)
+            } finally {
+                latch.countDown()
+            }
+        }
+        glSurfaceView.requestRender()
+        return latch.await(3, TimeUnit.SECONDS) && failure.get() == null
+    }
+
+    private fun fallBackFromArCore(reason: String) {
+        if (!arCoreSharedCameraActive) return
+        disableArCoreForCurrentCamera = true
+        val restart = activityActive
+        closeActiveCamera()
+        updateFocusStatus("$reason · continuing with screen-only focus")
+        if (restart) textureView.postDelayed({ openCamera() }, CAMERA_REOPEN_DELAY_MS)
     }
 
     private fun discoverCameras() {
@@ -402,35 +684,37 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun configurePreview(device: CameraDevice, epoch: Int) {
-        val profile = activeProfile ?: return
+    private fun prepareCameraOutputs(profile: SensorProfile, preferredPreviewSize: Size?) {
         val texture = textureView.surfaceTexture ?: return
-        try {
-            val map = profile.characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val previewSize = map?.getOutputSizes(SurfaceTexture::class.java)
-                ?.minByOrNull { abs(it.width.toFloat() / it.height - 4f / 3f) }
-            val jpegSize = profile.jpegSize
-            if (previewSize == null || jpegSize == null) {
-                updateStatus("Selected camera does not expose a preview and JPEG output")
-                return
+        val map = profile.characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty().toList()
+        val previewSize = if (preferredPreviewSize != null) {
+            previewSizes.minByOrNull {
+                abs(it.width.toFloat() / it.height -
+                    preferredPreviewSize.width.toFloat() / preferredPreviewSize.height)
             }
-            texture.setDefaultBufferSize(previewSize.width, previewSize.height)
-            previewSurface = Surface(texture)
-            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2).apply {
+        } else {
+            previewSizes.minByOrNull { abs(it.width.toFloat() / it.height - 4f / 3f) }
+        }
+        val jpegSize = profile.jpegSize
+        if (previewSize == null || jpegSize == null) {
+            throw IllegalStateException("Selected camera does not expose preview and JPEG outputs")
+        }
+        texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+        this.previewSize = previewSize
+        configurePreviewTransform(textureView.width, textureView.height)
+        previewSurface = Surface(texture)
+        jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2).apply {
+            setOnImageAvailableListener({ reader ->
+                reader.acquireNextImage()?.let { image -> receiveImage(image, isRaw = false) }
+            }, cameraHandler)
+        }
+        profile.rawSize?.let { rawSize ->
+            rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2).apply {
                 setOnImageAvailableListener({ reader ->
-                    reader.acquireNextImage()?.let { image -> receiveImage(image, isRaw = false) }
+                    reader.acquireNextImage()?.let { image -> receiveImage(image, isRaw = true) }
                 }, cameraHandler)
             }
-            profile.rawSize?.let { rawSize ->
-                rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2).apply {
-                    setOnImageAvailableListener({ reader ->
-                        reader.acquireNextImage()?.let { image -> receiveImage(image, isRaw = true) }
-                    }, cameraHandler)
-                }
-            }
-            createSession(device, epoch, includeRaw = rawReader != null)
-        } catch (e: Exception) {
-            updateStatus("Preview setup failed: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -438,7 +722,12 @@ class MainActivity : Activity() {
         val preview = previewSurface ?: return
         val jpeg = jpegReader?.surface ?: return
         val profile = activeProfile ?: return
-        val surfaces = mutableListOf(preview, jpeg)
+        val surfaces = mutableListOf<Surface>()
+        if (arCoreSharedCameraActive) {
+            surfaces.addAll(sharedCamera?.arCoreSurfaces.orEmpty())
+        }
+        surfaces.add(preview)
+        surfaces.add(jpeg)
         if (includeRaw) rawReader?.surface?.let(surfaces::add)
 
         val outputs = surfaces.map { surface ->
@@ -455,16 +744,23 @@ class MainActivity : Activity() {
                 session = configuredSession
                 activeRawSession = includeRaw
                 try {
-                    previewRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                        addTarget(preview)
+                    previewRequestBuilder = device.createCaptureRequest(
+                        if (arCoreSharedCameraActive) {
+                            CameraDevice.TEMPLATE_RECORD
+                        } else {
+                            CameraDevice.TEMPLATE_PREVIEW
+                        }
+                    ).apply {
+                        surfaces.forEach(::addTarget)
                         set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        applyFocusRegions(this)
                         applyZoom(this)
                     }
                     configuredSession.setRepeatingRequest(
                         previewRequestBuilder!!.build(),
-                        null,
+                        if (arCoreSharedCameraActive) arCaptureCallback else null,
                         cameraHandler
                     )
                     runOnUiThread {
@@ -476,8 +772,15 @@ class MainActivity : Activity() {
                         if (activeRawSession) selectedLensDescription()
                         else "${selectedLensDescription()} · simultaneous RAW/JPEG unavailable"
                     )
+                    if (arCoreSharedCameraActive) {
+                        updateFocusStatus("ARCore camera session ready · starting world tracking")
+                    }
                 } catch (e: Exception) {
-                    updateStatus("Preview error: ${e.message ?: e.javaClass.simpleName}")
+                    if (arCoreSharedCameraActive) {
+                        fallBackFromArCore("ARCore preview request failed")
+                    } else {
+                        failCameraSession(epoch, "Preview error: ${e.message ?: e.javaClass.simpleName}")
+                    }
                 }
             }
 
@@ -485,37 +788,52 @@ class MainActivity : Activity() {
                 failedSession.close()
                 if (includeRaw && epoch == cameraEpoch) {
                     createSession(device, epoch, includeRaw = false)
+                } else if (arCoreSharedCameraActive && epoch == cameraEpoch) {
+                    fallBackFromArCore("ARCore camera stream combination unsupported")
                 } else {
-                    updateStatus("Camera session configuration failed")
+                    failCameraSession(epoch, "Camera session configuration failed")
+                }
+            }
+
+            override fun onActive(activeSession: CameraCaptureSession) {
+                if (!arCoreSharedCameraActive || arCoreActive) return
+                try {
+                    val session = arSession ?: return
+                    session.resume()
+                    arCoreActive = true
+                    sharedCamera?.setCaptureCallback(arCaptureCallback, cameraHandler)
+                    glSurfaceView.requestRender()
+                    updateFocusStatus("ARCore tracking: move phone slowly to map the scene")
+                } catch (e: CameraNotAvailableException) {
+                    fallBackFromArCore("ARCore could not start camera tracking")
+                } catch (e: RuntimeException) {
+                    fallBackFromArCore("ARCore could not initialize camera tracking")
                 }
             }
         }
 
         try {
-            val configuration = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
-                outputs,
-                cameraExecutor,
+            val arCallback = if (arCoreSharedCameraActive) {
+                sharedCamera!!.createARSessionStateCallback(callback, cameraHandler)
+            } else {
                 callback
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                !device.isSessionConfigurationSupported(configuration)
-            ) {
-                if (includeRaw) {
-                    createSession(device, epoch, includeRaw = false)
-                } else {
-                    updateStatus("Camera cannot configure preview and JPEG at the advertised size")
-                }
-                return
             }
-            device.createCaptureSession(configuration)
+            device.createCaptureSessionByOutputConfigurations(outputs, arCallback, cameraHandler)
         } catch (e: Exception) {
             if (includeRaw && epoch == cameraEpoch) {
                 createSession(device, epoch, includeRaw = false)
+            } else if (arCoreSharedCameraActive && epoch == cameraEpoch) {
+                fallBackFromArCore("ARCore camera session could not be configured")
             } else {
-                updateStatus("Session error: ${e.message ?: e.javaClass.simpleName}")
+                failCameraSession(epoch, "Session error: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+    }
+
+    private fun failCameraSession(epoch: Int, message: String) {
+        if (epoch != cameraEpoch) return
+        closeActiveCamera()
+        updateStatus(message)
     }
 
     private fun capturePhoto() {
@@ -565,9 +883,17 @@ class MainActivity : Activity() {
                 addTarget(jpegSurface)
                 if (activeRawSession) rawReader?.let { addTarget(it.surface) }
                 set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    if (!focusAfSupported) {
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    } else {
+                        CaptureRequest.CONTROL_AF_MODE_AUTO
+                    }
+                )
                 set(CaptureRequest.JPEG_QUALITY, 100.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
+                applyFocusRegions(this)
                 applyZoom(this)
             }.build()
             activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
@@ -667,6 +993,7 @@ class MainActivity : Activity() {
     private fun selectLens(option: LensOption) {
         if (selectedOption == option || cameraOpening) return
         selectedOption = option
+        disableArCoreForCurrentCamera = false
         captureButton.isEnabled = false
         closeActiveCamera()
         renderLensButtons()
@@ -698,6 +1025,525 @@ class MainActivity : Activity() {
                         marginEnd = 3
                     }
                 )
+            }
+        }
+    }
+
+    private fun focusAtPreviewPoint(viewX: Float, viewY: Float) {
+        val device = cameraDevice
+        val activeSession = session
+        if (device == null || activeSession == null || previewRequestBuilder == null) {
+            updateFocusStatus("Camera not ready · no world tracking")
+            return
+        }
+        val generation = ++focusGeneration
+        if (arCoreSharedCameraActive) {
+            pendingSpatialTap.set(PointF(viewX, viewY))
+            spatialMeteringPoint = PointF(viewX, viewY)
+            glSurfaceView.requestRender()
+        } else {
+            pendingSpatialTap.set(null)
+        }
+        focusIndicator.setFocusPoint(viewX, viewY)
+        cameraHandler.post {
+            if (generation != focusGeneration || this.session !== activeSession ||
+                cameraDevice !== device
+            ) return@post
+            applyTapFocus(viewX, viewY, activeSession, generation)
+        }
+    }
+
+    private fun applyTapFocus(
+        viewX: Float,
+        viewY: Float,
+        activeSession: CameraCaptureSession,
+        generation: Int
+    ) {
+        val builder = previewRequestBuilder ?: return
+        val profile = activeProfile ?: return
+        val region = meteringRegionForViewPoint(viewX, viewY)
+        val maxAfRegions = profile.characteristics
+            .get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = profile.characteristics
+            .get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        if (region == null || (maxAfRegions == 0 && maxAeRegions == 0)) {
+            focusMeteringRegion = null
+            focusAfSupported = false
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            applyFocusRegions(builder)
+            try {
+                activeSession.setRepeatingRequest(builder.build(), null, cameraHandler)
+            } catch (e: Exception) {
+                updateFocusStatus("Camera metering unavailable · screen marker only")
+                return
+            }
+            updateFocusStatus("Screen marker only · camera metering regions unavailable")
+            return
+        }
+
+        focusMeteringRegion = region
+        focusAfSupported = maxAfRegions > 0
+        builder.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            if (focusAfSupported) {
+                CaptureRequest.CONTROL_AF_MODE_AUTO
+            } else {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+        )
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        applyFocusRegions(builder)
+
+        try {
+            activeSession.setRepeatingRequest(builder.build(), null, cameraHandler)
+            if (!focusAfSupported) {
+                updateFocusStatus("Camera AE metered at tap · AF region unavailable · screen-only marker")
+                return
+            }
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            activeSession.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (generation != focusGeneration) return
+                    builder.set(
+                        CaptureRequest.CONTROL_AF_TRIGGER,
+                        CameraMetadata.CONTROL_AF_TRIGGER_IDLE
+                    )
+                    if (arCoreSharedCameraActive) {
+                        builder.set(
+                            CaptureRequest.CONTROL_AF_MODE,
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                        )
+                    }
+                    try {
+                        this@MainActivity.session?.setRepeatingRequest(
+                            builder.build(),
+                            object : CameraCaptureSession.CaptureCallback() {
+                                override fun onCaptureCompleted(
+                                    session: CameraCaptureSession,
+                                    request: CaptureRequest,
+                                    result: TotalCaptureResult
+                                ) {
+                                    if (generation == focusGeneration) {
+                                        val focused = result.get(CaptureResult.CONTROL_AF_STATE) ==
+                                            CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                                        runOnUiThread { focusIndicator.setFocused(focused) }
+                                    }
+                                }
+                            },
+                            cameraHandler
+                        )
+                    } catch (e: Exception) {
+                        updateFocusStatus("Focus request failed · world tracking unavailable")
+                    }
+                }
+
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    if (generation == focusGeneration) {
+                        builder.set(
+                            CaptureRequest.CONTROL_AF_TRIGGER,
+                            CameraMetadata.CONTROL_AF_TRIGGER_IDLE
+                        )
+                        runOnUiThread { focusIndicator.setFocused(false) }
+                        updateFocusStatus("Autofocus failed · screen marker only")
+                    }
+                }
+            }, cameraHandler)
+            updateFocusStatus(
+                if (maxAeRegions > 0) {
+                    "Camera AF/AE at tap · screen-only marker · world tracking unavailable"
+                } else {
+                    "Camera AF at tap · AE region unavailable · screen-only marker"
+                }
+            )
+        } catch (e: Exception) {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            runOnUiThread { focusIndicator.setFocused(false) }
+            updateFocusStatus("Focus request failed · world tracking unavailable")
+        }
+    }
+
+    private fun meteringRegionForViewPoint(viewX: Float, viewY: Float): MeteringRectangle? {
+        val profile = activeProfile ?: return null
+        if (focusIndicator.width <= 0 || focusIndicator.height <= 0) return null
+        val activeArray = profile.characteristics
+            .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val requestedCrop = previewRequestBuilder?.get(CaptureRequest.SCALER_CROP_REGION)
+        val crop = Rect(requestedCrop ?: activeArray).apply {
+            intersect(activeArray)
+        }
+        if (crop.isEmpty) return null
+
+        val ratio = if (selectedOption?.optical == true) {
+            1f
+        } else {
+            selectedOption?.targetRatio ?: 1f
+        }
+        val hasZoomRatioControl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            profile.characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+        if (hasZoomRatioControl && ratio > 1f) {
+            val width = (crop.width() / ratio).toInt().coerceAtLeast(1)
+            val height = (crop.height() / ratio).toInt().coerceAtLeast(1)
+            val left = crop.left + (crop.width() - width) / 2
+            val top = crop.top + (crop.height() - height) / 2
+            crop.set(left, top, left + width, top + height)
+        }
+        val streamSize = previewSize ?: return null
+        val streamAspect = streamSize.width.toFloat() / streamSize.height
+        val cropAspect = crop.width().toFloat() / crop.height()
+        if (cropAspect > streamAspect) {
+            val visibleWidth = (crop.height() * streamAspect).toInt().coerceAtLeast(1)
+            val left = crop.left + (crop.width() - visibleWidth) / 2
+            crop.set(left, crop.top, left + visibleWidth, crop.bottom)
+        } else if (cropAspect < streamAspect) {
+            val visibleHeight = (crop.width() / streamAspect).toInt().coerceAtLeast(1)
+            val top = crop.top + (crop.height() - visibleHeight) / 2
+            crop.set(crop.left, top, crop.right, top + visibleHeight)
+        }
+
+        val displayX = (viewX / focusIndicator.width).coerceIn(0f, 1f)
+        val displayY = (viewY / focusIndicator.height).coerceIn(0f, 1f)
+        val sensorOrientation = profile.characteristics
+            .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val displayDegrees = displayRotationDegrees()
+        val relativeRotation = (sensorOrientation - displayDegrees + 360) % 360
+        val rotatedAspect = if (relativeRotation == 90 || relativeRotation == 270) {
+            crop.height().toFloat() / crop.width()
+        } else {
+            crop.width().toFloat() / crop.height()
+        }
+        val viewAspect = focusIndicator.width.toFloat() / focusIndicator.height
+
+        var imageX = displayX
+        var imageY = displayY
+        if (rotatedAspect > viewAspect) {
+            val visibleWidth = viewAspect / rotatedAspect
+            imageX = (1f - visibleWidth) / 2f + displayX * visibleWidth
+        } else if (rotatedAspect < viewAspect) {
+            val visibleHeight = rotatedAspect / viewAspect
+            imageY = (1f - visibleHeight) / 2f + displayY * visibleHeight
+        }
+
+        val (sensorX, sensorY) = when (relativeRotation) {
+            90 -> imageY to (1f - imageX)
+            180 -> (1f - imageX) to (1f - imageY)
+            270 -> (1f - imageY) to imageX
+            else -> imageX to imageY
+        }
+        val centerX = crop.left + sensorX * crop.width()
+        val centerY = crop.top + sensorY * crop.height()
+        val regionWidth = (crop.width() / FOCUS_REGION_DIVISOR)
+            .coerceAtLeast(MIN_FOCUS_REGION_SIZE)
+            .coerceAtMost(crop.width())
+        val regionHeight = (crop.height() / FOCUS_REGION_DIVISOR)
+            .coerceAtLeast(MIN_FOCUS_REGION_SIZE)
+            .coerceAtMost(crop.height())
+        val halfWidth = regionWidth / 2
+        val halfHeight = regionHeight / 2
+        val left = (centerX.toInt() - halfWidth).coerceIn(crop.left, crop.right - regionWidth)
+        val top = (centerY.toInt() - halfHeight).coerceIn(crop.top, crop.bottom - regionHeight)
+        return MeteringRectangle(
+            Rect(left, top, left + regionWidth, top + regionHeight),
+            MeteringRectangle.METERING_WEIGHT_MAX
+        )
+    }
+
+    private fun applyFocusRegions(builder: CaptureRequest.Builder) {
+        val region = focusMeteringRegion
+        val profile = activeProfile ?: return
+        val characteristics = profile.characteristics
+        val maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val regions = region?.let { arrayOf(it) }
+        builder.set(CaptureRequest.CONTROL_AF_REGIONS, if (maxAfRegions > 0) regions else null)
+        builder.set(CaptureRequest.CONTROL_AE_REGIONS, if (maxAeRegions > 0) regions else null)
+    }
+
+    private fun displayRotationDegrees(): Int = when (windowManager.defaultDisplay.rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    private fun configurePreviewTransform(viewWidth: Int, viewHeight: Int) {
+        val size = previewSize ?: return
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        val sensorOrientation = activeProfile?.characteristics
+            ?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val rotation = (sensorOrientation - displayRotationDegrees() + 360) % 360
+        val rotatedWidth = if (rotation == 90 || rotation == 270) size.height else size.width
+        val rotatedHeight = if (rotation == 90 || rotation == 270) size.width else size.height
+        val scale = maxOf(
+            viewWidth.toFloat() / rotatedWidth,
+            viewHeight.toFloat() / rotatedHeight
+        )
+        val offsetX = (viewWidth - rotatedWidth * scale) / 2f
+        val offsetY = (viewHeight - rotatedHeight * scale) / 2f
+        val matrixValues = when (rotation) {
+            90 -> floatArrayOf(
+                0f, -scale, offsetX + size.height * scale,
+                scale, 0f, offsetY,
+                0f, 0f, 1f
+            )
+            180 -> floatArrayOf(
+                -scale, 0f, offsetX + size.width * scale,
+                0f, -scale, offsetY + size.height * scale,
+                0f, 0f, 1f
+            )
+            270 -> floatArrayOf(
+                0f, scale, offsetX,
+                -scale, 0f, offsetY + size.width * scale,
+                0f, 0f, 1f
+            )
+            else -> floatArrayOf(
+                scale, 0f, offsetX,
+                0f, scale, offsetY,
+                0f, 0f, 1f
+            )
+        }
+        textureView.setTransform(Matrix().apply { setValues(matrixValues) })
+    }
+
+    private fun updateFocusStatus(message: String) {
+        runOnUiThread { if (::focusStatus.isInitialized) focusStatus.text = message }
+    }
+
+    private fun updateSpatialFrame() {
+        val activeArSession = arSession ?: return
+        if (!arCoreActive || !arCoreSharedCameraActive ||
+            glViewportWidth <= 0 || glViewportHeight <= 0
+        ) return
+        try {
+            if (arCoreDisplayGeometryDirty) {
+                activeArSession.setDisplayGeometry(
+                    windowManager.defaultDisplay.rotation,
+                    glViewportWidth,
+                    glViewportHeight
+                )
+                arCoreDisplayGeometryDirty = false
+            }
+            val frame = activeArSession.update()
+            val camera = frame.camera
+            if (camera.trackingState != TrackingState.TRACKING) {
+                val currentAnchor = synchronized(anchorLock) { spatialAnchor }
+                if (currentAnchor?.trackingState == TrackingState.STOPPED) {
+                    loseSpatialAnchor("World tracking lost · showing screen-only focus")
+                    return
+                }
+                val anchorExists = currentAnchor != null
+                setSpatialStatus(
+                    if (anchorExists) {
+                        runOnUiThread { focusIndicator.setTrackingPaused() }
+                        "Tracking paused · ARCore is relocalizing; anchor retained"
+                    } else {
+                        "ARCore tracking paused · move phone slowly to map the scene"
+                    }
+                )
+                if (camera.trackingState == TrackingState.STOPPED) {
+                    loseSpatialAnchor("World tracking lost · showing screen-only focus")
+                }
+                return
+            }
+
+            pendingSpatialTap.getAndSet(null)?.let { tap ->
+                replaceSpatialAnchor(frame, camera, tap)
+            }
+
+            val anchor = synchronized(anchorLock) { spatialAnchor }
+            if (anchor == null) {
+                if (spatialStatus == null || spatialStatus!!.startsWith("ARCore tracking paused")) {
+                    setSpatialStatus("ARCore tracking · tap a visible surface to anchor focus")
+                }
+                return
+            }
+            when (anchor.trackingState) {
+                TrackingState.TRACKING -> {
+                    val projected = projectAnchor(frame, anchor)
+                    if (projected == null) {
+                        runOnUiThread {
+                            focusIndicator.setIndicatorVisible(false)
+                            focusIndicator.contentDescription =
+                                "Spatial focus target is tracked but outside the preview"
+                        }
+                        setSpatialStatus("3D focus anchor active · target is outside the preview")
+                    } else {
+                        runOnUiThread {
+                            focusIndicator.setSpatialFocusPoint(projected.x, projected.y)
+                        }
+                        retargetCameraMetering(projected)
+                        setSpatialStatus(spatialMeteringStatus())
+                    }
+                }
+                TrackingState.PAUSED ->
+                    setSpatialStatus("Tracking paused · ARCore is relocalizing; anchor retained")
+                TrackingState.STOPPED ->
+                    loseSpatialAnchor("Spatial tracking lost · showing screen-only focus")
+            }
+        } catch (e: CameraNotAvailableException) {
+            loseSpatialAnchor("ARCore camera tracking interrupted · screen-only focus")
+        } catch (e: RuntimeException) {
+            loseSpatialAnchor("ARCore tracking unavailable · screen-only focus")
+        }
+    }
+
+    private fun replaceSpatialAnchor(frame: Frame, camera: com.google.ar.core.Camera, tap: PointF) {
+        synchronized(anchorLock) {
+            spatialAnchor?.detach()
+            spatialAnchor = null
+        }
+        val hit = try {
+            frame.hitTest(tap.x, tap.y).firstOrNull { hitResult ->
+                when (val trackable = hitResult.trackable) {
+                    is Plane -> trackable.trackingState == TrackingState.TRACKING &&
+                        trackable.isPoseInPolygon(hitResult.hitPose) &&
+                        distanceBetween(hitResult.hitPose.translation, camera.pose.translation) > 0f
+                    is Point -> trackable.trackingState == TrackingState.TRACKING &&
+                        trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
+                    else -> false
+                }
+            }
+        } catch (e: RuntimeException) {
+            null
+        }
+        if (hit == null) {
+            setSpatialStatus("No reliable ARCore surface hit · screen-only focus")
+            return
+        }
+        try {
+            val newAnchor = hit.createAnchor()
+            synchronized(anchorLock) { spatialAnchor = newAnchor }
+            setSpatialStatus("Surface found · locking spatial focus")
+        } catch (e: RuntimeException) {
+            setSpatialStatus("Could not anchor this surface · screen-only focus")
+        }
+    }
+
+    private fun projectAnchor(frame: Frame, anchor: Anchor): PointF? {
+        val camera = frame.camera
+        val anchorMatrix = FloatArray(16)
+        anchor.pose.toMatrix(anchorMatrix, 0)
+        val viewMatrix = FloatArray(16)
+        val projectionMatrix = FloatArray(16)
+        camera.getViewMatrix(viewMatrix, 0)
+        camera.getProjectionMatrix(projectionMatrix, 0, 0.05f, 100f)
+        val viewProjection = FloatArray(16)
+        android.opengl.Matrix.multiplyMM(viewProjection, 0, projectionMatrix, 0, viewMatrix, 0)
+        val worldOrigin = floatArrayOf(anchorMatrix[12], anchorMatrix[13], anchorMatrix[14], 1f)
+        val clip = FloatArray(4)
+        android.opengl.Matrix.multiplyMV(clip, 0, viewProjection, 0, worldOrigin, 0)
+        if (clip[3] <= 0f) return null
+        val x = ((clip[0] / clip[3] + 1f) * 0.5f) * focusIndicator.width
+        val y = ((1f - clip[1] / clip[3]) * 0.5f) * focusIndicator.height
+        if (x !in 0f..focusIndicator.width.toFloat() ||
+            y !in 0f..focusIndicator.height.toFloat()
+        ) return null
+        return PointF(x, y)
+    }
+
+    private fun retargetCameraMetering(point: PointF) {
+        val previous = spatialMeteringPoint
+        if (previous != null && hypot((point.x - previous.x).toDouble(), (point.y - previous.y).toDouble()) <
+            METERING_REPROJECT_THRESHOLD_PX
+        ) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSpatialMeteringUpdateMs < SPATIAL_METERING_INTERVAL_MS) return
+        lastSpatialMeteringUpdateMs = now
+        spatialMeteringPoint = PointF(point.x, point.y)
+        cameraHandler.post { applyAnchorMeteringPoint(point.x, point.y) }
+    }
+
+    private fun spatialMeteringStatus(): String {
+        val characteristics = activeProfile?.characteristics
+            ?: return "3D anchor tracked · camera metering unavailable"
+        val hasAf = (characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0
+        val hasAe = (characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
+        return when {
+            hasAf && hasAe -> "3D focus anchored · Camera2 AF/AE follow the point"
+            hasAf -> "3D anchor active · Camera2 AF follows; AE region unavailable"
+            hasAe -> "3D anchor active · AF region unavailable; Camera2 AE follows"
+            else -> "3D anchor tracked · camera metering regions unsupported"
+        }
+    }
+
+    private fun applyAnchorMeteringPoint(x: Float, y: Float) {
+        if (!arCoreActive) return
+        val builder = previewRequestBuilder ?: return
+        val activeSession = session ?: return
+        val profile = activeProfile ?: return
+        val region = meteringRegionForViewPoint(x, y) ?: return
+        if ((profile.characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) == 0 &&
+            (profile.characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) == 0
+        ) return
+        focusMeteringRegion = region
+        focusAfSupported =
+            (profile.characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0
+        builder.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        )
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        applyFocusRegions(builder)
+        try {
+            activeSession.setRepeatingRequest(builder.build(), arCaptureCallback, cameraHandler)
+        } catch (e: Exception) {
+            setSpatialStatus("Camera2 focus could not follow anchor · screen marker retained")
+        }
+    }
+
+    private fun loseSpatialAnchor(message: String) {
+        synchronized(anchorLock) {
+            spatialAnchor?.detach()
+            spatialAnchor = null
+        }
+        runOnUiThread { focusIndicator.setTrackingLostState() }
+        setSpatialStatus(message)
+    }
+
+    private fun setSpatialStatus(message: String) {
+        if (spatialStatus == message) return
+        spatialStatus = message
+        updateFocusStatus(message)
+    }
+
+    private fun distanceBetween(first: FloatArray, second: FloatArray): Float {
+        val dx = first[0] - second[0]
+        val dy = first[1] - second[1]
+        val dz = first[2] - second[2]
+        return kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+
+    private fun closeArCoreSession() {
+        arCoreActive = false
+        arCoreSharedCameraActive = false
+        pendingSpatialTap.set(null)
+        synchronized(anchorLock) {
+            try {
+                spatialAnchor?.detach()
+            } catch (_: RuntimeException) {
+            }
+            spatialAnchor = null
+        }
+        val previous = arSession
+        arSession = null
+        sharedCamera = null
+        arCameraId = null
+        arTextureSize = null
+        if (previous != null) {
+            try {
+                previous.close()
+            } catch (_: RuntimeException) {
             }
         }
     }
@@ -836,13 +1682,29 @@ class MainActivity : Activity() {
     private fun closeActiveCamera() {
         cameraEpoch++
         cameraOpening = false
+        if (arCoreActive) {
+            try {
+                arSession?.pause()
+            } catch (_: CameraNotAvailableException) {
+            }
+        }
+        arCoreActive = false
+        focusGeneration++
+        focusMeteringRegion = null
+        focusAfSupported = false
+        spatialMeteringPoint = null
+        lastSpatialMeteringUpdateMs = 0L
+        focusIndicator.clearFocus()
+        updateFocusStatus("World tracking unavailable · screen focus cleared")
         captureTimeoutRunnable?.let(cameraHandler::removeCallbacks)
         captureTimeoutRunnable = null
         session?.close()
         session = null
         cameraDevice?.close()
         cameraDevice = null
+        closeArCoreSession()
         previewRequestBuilder = null
+        previewSize = null
         previewSurface?.release()
         previewSurface = null
         jpegReader?.close()
@@ -859,6 +1721,127 @@ class MainActivity : Activity() {
 
     private fun updateStatus(message: String) {
         runOnUiThread { if (::status.isInitialized) status.text = message }
+    }
+
+    private inner class FocusIndicatorView(context: android.content.Context) : View(context) {
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFE6F0F6.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.5f)
+        }
+        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xDDE6F0F6.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFE6F0F6.toInt()
+            style = Paint.Style.FILL
+        }
+        private var point: PointF? = null
+        private var focused = false
+        private var indicatorVisible = false
+
+        init {
+            contentDescription = "Screen-fixed focus marker; world tracking unavailable"
+        }
+
+        fun setFocusPoint(x: Float, y: Float) {
+            point = PointF(x, y)
+            focused = false
+            indicatorVisible = true
+            contentDescription = "Screen-fixed focus marker; not world-anchored"
+            invalidate()
+        }
+
+        fun setSpatialFocusPoint(x: Float, y: Float) {
+            point = PointF(x, y)
+            focused = true
+            indicatorVisible = true
+            contentDescription = "Focus marker projected from a tracked 3D world anchor"
+            invalidate()
+        }
+
+        fun setTrackingPaused() {
+            indicatorVisible = true
+            focused = false
+            contentDescription = "Spatial anchor retained; tracking paused, marker at last known projection"
+            invalidate()
+        }
+
+        fun setTrackingLostState() {
+            indicatorVisible = true
+            focused = false
+            contentDescription = "World tracking lost; showing screen-fixed focus fallback"
+            invalidate()
+        }
+
+        fun setFocused(value: Boolean) {
+            focused = value
+            invalidate()
+        }
+
+        fun clearFocus() {
+            point = null
+            focused = false
+            indicatorVisible = false
+            invalidate()
+        }
+
+        fun setIndicatorVisible(visible: Boolean) {
+            indicatorVisible = visible
+            if (!visible) {
+                contentDescription = "Spatial focus target is outside the preview"
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (!indicatorVisible) return
+            val marker = point ?: return
+            val color = if (focused) 0xFFC9E4D7.toInt() else 0xFFE6F0F6.toInt()
+            ringPaint.color = color
+            centerPaint.color = color
+            val radius = dp(17f)
+            val tickInner = dp(22f)
+            val tickOuter = dp(28f)
+            canvas.drawCircle(marker.x, marker.y, radius, ringPaint)
+            canvas.drawCircle(marker.x, marker.y, dp(3f), centerPaint)
+            for (index in 0 until 4) {
+                val angle = Math.toRadians(index * 90.0)
+                val dx = kotlin.math.cos(angle).toFloat()
+                val dy = kotlin.math.sin(angle).toFloat()
+                canvas.drawLine(
+                    marker.x + dx * tickInner,
+                    marker.y + dy * tickInner,
+                    marker.x + dx * tickOuter,
+                    marker.y + dy * tickOuter,
+                    tickPaint
+                )
+            }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> return true
+                MotionEvent.ACTION_UP -> {
+                    if (event.pointerCount == 1) focusAtPreviewPoint(event.x, event.y)
+                    performClick()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> return true
+            }
+            return true
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
+
+        private fun dp(value: Float): Float = value * resources.displayMetrics.density
     }
 
     override fun onRequestPermissionsResult(
@@ -886,6 +1869,10 @@ class MainActivity : Activity() {
     private companion object {
         const val CAMERA_PERMISSION_REQUEST = 10
         const val CAPTURE_TIMEOUT_MS = 15_000L
+        const val CAMERA_REOPEN_DELAY_MS = 250L
+        const val FOCUS_REGION_DIVISOR = 12
+        const val MIN_FOCUS_REGION_SIZE = 64
+        const val SPATIAL_METERING_INTERVAL_MS = 100L
         const val STANDARD_WIDE_EQUIVALENT_MM = 24f
         const val STANDARD_FULL_FRAME_DIAGONAL_MM = 43.266f
         const val OPTICAL_MATCH_TOLERANCE = 0.20f
