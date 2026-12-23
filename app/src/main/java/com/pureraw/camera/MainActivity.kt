@@ -1694,7 +1694,7 @@ class MainActivity : Activity() {
         focusAfSupported = false
         spatialMeteringPoint = null
         lastSpatialMeteringUpdateMs = 0L
-        focusIndicator.clearFocus()
+        focusIndicator.clearFocusMarker()
         updateFocusStatus("World tracking unavailable · screen focus cleared")
         captureTimeoutRunnable?.let(cameraHandler::removeCallbacks)
         captureTimeoutRunnable = null
@@ -1782,7 +1782,7 @@ class MainActivity : Activity() {
             invalidate()
         }
 
-        fun clearFocus() {
+        fun clearFocusMarker() {
             point = null
             focused = false
             indicatorVisible = false
@@ -1872,6 +1872,7 @@ class MainActivity : Activity() {
         const val CAMERA_REOPEN_DELAY_MS = 250L
         const val FOCUS_REGION_DIVISOR = 12
         const val MIN_FOCUS_REGION_SIZE = 64
+        const val METERING_REPROJECT_THRESHOLD_PX = 12f
         const val SPATIAL_METERING_INTERVAL_MS = 100L
         const val STANDARD_WIDE_EQUIVALENT_MM = 24f
         const val STANDARD_FULL_FRAME_DIAGONAL_MM = 43.266f
