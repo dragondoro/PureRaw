@@ -396,7 +396,7 @@ class MainActivity : Activity() {
     ): CameraCharacteristics? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         return try {
-            chars.getPhysicalCameraCharacteristics(physicalId)
+            cameraManager.getCameraCharacteristics(physicalId)
         } catch (_: Exception) {
             null
         }
